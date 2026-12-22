@@ -2,10 +2,15 @@ import csv
 import hashlib
 import logging
 from pathlib import Path
+from typing import Iterable
 
 import openpyxl
 from docling.datamodel.base_models import ConversionStatus, InputFormat
-from docling.datamodel.pipeline_options import PdfPipelineOptions, TableFormerMode
+from docling.datamodel.pipeline_options import (
+    PdfPipelineOptions,
+    RapidOcrOptions,
+    TableFormerMode,
+)
 from docling.document_converter import DocumentConverter, PdfFormatOption
 
 from src.ingestion.models import ParsedDocument, ParseStatus
@@ -49,6 +54,7 @@ class ComplianceDoclingParser:
             do_ocr=enable_ocr,
             do_table_structure=True,
             enable_remote_services=False,
+            ocr_options=RapidOcrOptions(backend="onnxruntime"),
         )
         pdf_options.table_structure_options.mode = (
             TableFormerMode.ACCURATE if accurate_tables else TableFormerMode.FAST
@@ -60,29 +66,53 @@ class ComplianceDoclingParser:
             }
         )
 
-    def parse_directory(self, input_dir: Path) -> list[ParsedDocument]:
-        input_dir = input_dir.resolve()
-        if not input_dir.is_dir():
-            raise FileNotFoundError(f"Dossier introuvable : {input_dir}")
+    def parse_files(self, file_paths: Iterable[Path | str]) -> list[ParsedDocument]:
+        """Parse an explicit list of files, deduplicating identical resolved paths."""
+        seen: set[Path] = set()
+        unique_paths: list[Path] = []
 
-        files = sorted(
-            p for p in input_dir.rglob("*")
-            if p.is_file() and not p.name.startswith((".", "~$"))
-        )
+        for raw_path in file_paths:
+            resolved = Path(raw_path).expanduser().resolve()
+            if resolved not in seen:
+                seen.add(resolved)
+                unique_paths.append(resolved)
 
-        return [self.parse_file(file_path, base_dir=input_dir) for file_path in files]
+        if not unique_paths:
+            raise ValueError("La liste de fichiers fournie est vide.")
 
-    def parse_file(self, file_path: Path, base_dir: Path) -> ParsedDocument:
-        ext = file_path.suffix.lower()
-        rel_path = file_path.relative_to(base_dir).as_posix()
-        size_bytes = file_path.stat().st_size
-        sha256 = self._compute_sha256(file_path)
+        return [self.parse_file(path) for path in unique_paths]
 
-        logger.info("Traitement de : %s", rel_path)
+    def parse_file(self, file_path: Path | str) -> ParsedDocument:
+        resolved = Path(file_path).expanduser().resolve()
+        filepath_str = str(resolved)
+
+        logger.info("Traitement de : %s", filepath_str)
+
+        if not resolved.exists():
+            return ParsedDocument(
+                filepath=filepath_str,
+                sha256="",
+                status=ParseStatus.FAILED,
+                parser_used="none",
+                error_message="Fichier introuvable.",
+            )
+
+        if not resolved.is_file():
+            return ParsedDocument(
+                filepath=filepath_str,
+                sha256="",
+                status=ParseStatus.SKIPPED,
+                parser_used="none",
+                error_message="Le chemin fourni n'est pas un fichier.",
+            )
+
+        ext = resolved.suffix.lower()
+        size_bytes = resolved.stat().st_size
+        sha256 = self._compute_sha256(resolved)
 
         if ext not in SUPPORTED_EXTENSIONS:
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.SKIPPED,
                 parser_used="none",
@@ -91,7 +121,7 @@ class ComplianceDoclingParser:
 
         if size_bytes > self.max_file_size_bytes:
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.SKIPPED,
                 parser_used="none",
@@ -102,23 +132,23 @@ class ComplianceDoclingParser:
             )
 
         if ext in CSV_EXTENSIONS:
-            return self._parse_csv(file_path, rel_path, sha256)
+            return self._parse_csv(resolved, filepath_str, sha256)
 
         if ext in EXCEL_EXTENSIONS and size_bytes > self.excel_fallback_bytes:
-            return self._parse_xlsx_openpyxl(file_path, rel_path, sha256)
+            return self._parse_xlsx_openpyxl(resolved, filepath_str, sha256)
 
-        doc = self._parse_with_docling(file_path, rel_path, sha256)
+        doc = self._parse_with_docling(resolved, filepath_str, sha256)
 
         if ext in EXCEL_EXTENSIONS and doc.status == ParseStatus.FAILED:
-            logger.warning("Échec Docling sur %s, bascule openpyxl.", rel_path)
-            return self._parse_xlsx_openpyxl(file_path, rel_path, sha256)
+            logger.warning("Échec Docling sur %s, bascule openpyxl.", filepath_str)
+            return self._parse_xlsx_openpyxl(resolved, filepath_str, sha256)
 
         return doc
 
     def _parse_with_docling(
         self,
         file_path: Path,
-        rel_path: str,
+        filepath_str: str,
         sha256: str,
     ) -> ParsedDocument:
         try:
@@ -128,15 +158,17 @@ class ComplianceDoclingParser:
                 max_num_pages=self.max_num_pages,
                 max_file_size=self.max_file_size_bytes,
             )
-            errors = [
-                getattr(err, "error_message", str(err))
-                for err in (result.errors or [])
-            ]
+            errors = list(
+                dict.fromkeys(
+                    getattr(err, "error_message", str(err))
+                    for err in (result.errors or [])
+                )
+            )
             err_text = "; ".join(errors) if errors else None
 
             if result.status == ConversionStatus.SUCCESS:
                 return ParsedDocument(
-                    filepath=rel_path,
+                    filepath=filepath_str,
                     sha256=sha256,
                     status=ParseStatus.SUCCESS,
                     parser_used="docling",
@@ -145,7 +177,7 @@ class ComplianceDoclingParser:
 
             if result.status == ConversionStatus.PARTIAL_SUCCESS:
                 return ParsedDocument(
-                    filepath=rel_path,
+                    filepath=filepath_str,
                     sha256=sha256,
                     status=ParseStatus.PARTIAL,
                     parser_used="docling",
@@ -154,7 +186,7 @@ class ComplianceDoclingParser:
                 )
 
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.FAILED,
                 parser_used="docling",
@@ -162,9 +194,9 @@ class ComplianceDoclingParser:
             )
 
         except Exception as exc:
-            logger.exception("Exception imprévue lors du parsing de %s", rel_path)
+            logger.exception("Exception imprévue lors du parsing de %s", filepath_str)
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.FAILED,
                 parser_used="docling",
@@ -174,7 +206,7 @@ class ComplianceDoclingParser:
     def _parse_xlsx_openpyxl(
         self,
         file_path: Path,
-        rel_path: str,
+        filepath_str: str,
         sha256: str,
     ) -> ParsedDocument:
         sections: list[str] = []
@@ -206,7 +238,7 @@ class ComplianceDoclingParser:
                     )
 
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.PARTIAL if truncated_sheets else ParseStatus.SUCCESS,
                 parser_used="openpyxl_fallback",
@@ -219,7 +251,7 @@ class ComplianceDoclingParser:
             )
         except Exception as exc:
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.FAILED,
                 parser_used="openpyxl_fallback",
@@ -232,7 +264,7 @@ class ComplianceDoclingParser:
     def _parse_csv(
         self,
         file_path: Path,
-        rel_path: str,
+        filepath_str: str,
         sha256: str,
     ) -> ParsedDocument:
         raw_text = None
@@ -245,7 +277,7 @@ class ComplianceDoclingParser:
 
         if raw_text is None:
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.FAILED,
                 parser_used="csv_reader",
@@ -273,7 +305,7 @@ class ComplianceDoclingParser:
                 md += f"\n\n*[NOTE : CSV tronqué à {self.excel_max_rows_per_sheet} lignes.]*"
 
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.PARTIAL if truncated else ParseStatus.SUCCESS,
                 parser_used="csv_reader",
@@ -282,7 +314,7 @@ class ComplianceDoclingParser:
             )
         except Exception as exc:
             return ParsedDocument(
-                filepath=rel_path,
+                filepath=filepath_str,
                 sha256=sha256,
                 status=ParseStatus.FAILED,
                 parser_used="csv_reader",

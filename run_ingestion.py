@@ -13,12 +13,13 @@ logging.basicConfig(
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Brique 1 : Ingestion Docling et consolidation de dossier conformité."
+        description="Brique 1 : Ingestion Docling et consolidation de pièces justificatives."
     )
     parser.add_argument(
-        "input_dir",
+        "files",
         type=Path,
-        help="Dossier des pièces justificatives.",
+        nargs="+",
+        help="Liste des chemins de fichiers à ingérer.",
     )
     parser.add_argument(
         "--dossier-id",
@@ -37,10 +38,9 @@ def main() -> None:
     )
     consolidator = TextConsolidator(max_context_tokens=100_000)
 
-    parsed_docs = doc_parser.parse_directory(args.input_dir)
+    parsed_docs = doc_parser.parse_files(args.files)
     consolidated_path, manifest_path, manifest = consolidator.consolidate(
         dossier_id=args.dossier_id,
-        input_dir=args.input_dir,
         documents=parsed_docs,
         output_dir=args.output_dir,
     )

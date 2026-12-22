@@ -21,7 +21,7 @@ class ParsedDocument(BaseModel):
 
 
 class DocumentAuditEntry(BaseModel):
-    """Miroir de ParsedDocument sans markdown_content, pour manifest.json."""
+    """Mirror of ParsedDocument without markdown_content, for manifest.json."""
     filepath: str
     sha256: str
     status: ParseStatus
@@ -32,7 +32,6 @@ class DocumentAuditEntry(BaseModel):
 class ConsolidationManifest(BaseModel):
     dossier_id: str
     created_at_utc: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
-    input_dir: str
     total_files_found: int
     succeeded: int
     partial: int

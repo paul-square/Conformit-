@@ -1,4 +1,5 @@
 import logging
+import re
 from pathlib import Path
 
 from src.ingestion.models import (
@@ -8,7 +9,7 @@ from src.ingestion.models import (
     ParseStatus,
 )
 
-import re
+logger = logging.getLogger(__name__)
 
 DOSSIER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
@@ -22,8 +23,6 @@ def _validate_dossier_id(dossier_id: str) -> str:
         )
     return cleaned
 
-logger = logging.getLogger(__name__)
-
 
 class TextConsolidator:
     def __init__(self, max_context_tokens: int = 100_000) -> None:
@@ -32,7 +31,6 @@ class TextConsolidator:
     def consolidate(
         self,
         dossier_id: str,
-        input_dir: Path,
         documents: list[ParsedDocument],
         output_dir: Path,
     ) -> tuple[Path, Path, ConsolidationManifest]:
@@ -44,7 +42,6 @@ class TextConsolidator:
 
         manifest = ConsolidationManifest(
             dossier_id=dossier_id,
-            input_dir=str(input_dir.resolve()),
             total_files_found=len(sorted_docs),
             succeeded=sum(d.status == ParseStatus.SUCCESS for d in sorted_docs),
             partial=sum(d.status == ParseStatus.PARTIAL for d in sorted_docs),
@@ -58,8 +55,6 @@ class TextConsolidator:
             ],
         )
 
-        # Premier assemblage pour calculer le volume exact de tokens,
-        # puis injection des valeurs définitives dans le frontmatter du Markdown.
         draft_md = self._render_markdown(manifest, sorted_docs)
         estimated_tokens = self._estimate_tokens(draft_md)
         context_warning = estimated_tokens > self.max_context_tokens
@@ -104,13 +99,11 @@ class TextConsolidator:
     @staticmethod
     def _build_manifest_frontmatter(manifest: ConsolidationManifest) -> str:
         safe_dossier_id = manifest.dossier_id.replace('"', '\\"')
-        safe_input_dir = manifest.input_dir.replace("\\", "\\\\").replace('"', '\\"')
         return "\n".join(
             [
                 "---",
                 f'dossier_id: "{safe_dossier_id}"',
                 f'created_at_utc: "{manifest.created_at_utc.isoformat()}"',
-                f'input_dir: "{safe_input_dir}"',
                 f"total_files_found: {manifest.total_files_found}",
                 f"succeeded: {manifest.succeeded}",
                 f"partial: {manifest.partial}",
@@ -132,8 +125,7 @@ class TextConsolidator:
             "",
             (
                 f"- **Généré le (UTC)** : {manifest.created_at_utc.isoformat()}\n"
-                f"- **Répertoire source** : `{manifest.input_dir}`\n"
-                f"- **Bilan des pièces** : {manifest.total_files_found} trouvée(s) "
+                f"- **Bilan des pièces** : {manifest.total_files_found} fournie(s) "
                 f"({manifest.succeeded} OK, {manifest.partial} partielle(s), "
                 f"{manifest.failed} en échec, {manifest.skipped} ignorée(s))\n"
                 f"- **Volume estimé** : {manifest.estimated_tokens:,} tokens "
@@ -144,23 +136,26 @@ class TextConsolidator:
             "|---|---|---|---|---|---|",
         ]
         for idx, doc in enumerate(docs, start=1):
+            safe_path = doc.filepath.replace("|", r"\|")
+            sha_display = f"`{doc.sha256}`" if doc.sha256 else "-"
             err = (
                 doc.error_message.replace("|", r"\|").replace("\r\n", " ").replace("\n", " ")
                 if doc.error_message
                 else "-"
             )
             lines.append(
-                f"| {idx} | {doc.filepath} | {doc.status.value} | "
-                f"{doc.parser_used} | `{doc.sha256}` | {err} |"
+                f"| {idx} | `{safe_path}` | {doc.status.value} | "
+                f"{doc.parser_used} | {sha_display} | {err} |"
             )
         return "\n".join(lines)
 
     @staticmethod
     def _format_document_block(index: int, doc: ParsedDocument) -> str:
+        short_sha = doc.sha256[:12] if doc.sha256 else "none"
         header = (
             f"=== DEBUT PIECE | piece: {index} | fichier: {doc.filepath} | "
             f"statut: {doc.status.value} | parser: {doc.parser_used} | "
-            f"sha256: {doc.sha256[:12]} ==="
+            f"sha256: {short_sha} ==="
         )
         lines = [header]
 
