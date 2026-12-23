@@ -2,8 +2,7 @@ import argparse
 import logging
 from pathlib import Path
 
-from src.ingestion.consolidator import TextConsolidator
-from src.ingestion.docling_parser import ComplianceDoclingParser
+from src.ingestion.pipeline import run_ingestion_pipeline
 
 logging.basicConfig(
     level=logging.INFO,
@@ -32,18 +31,14 @@ def main() -> None:
     parser.add_argument("--fast-tables", action="store_true")
     args = parser.parse_args()
 
-    doc_parser = ComplianceDoclingParser(
+    result = run_ingestion_pipeline(
+        files=args.files,
+        dossier_id=args.dossier_id,
+        output_dir=args.output_dir,
         enable_ocr=True,
         accurate_tables=not args.fast_tables,
     )
-    consolidator = TextConsolidator(max_context_tokens=100_000)
-
-    parsed_docs = doc_parser.parse_files(args.files)
-    consolidated_path, manifest_path, manifest = consolidator.consolidate(
-        dossier_id=args.dossier_id,
-        documents=parsed_docs,
-        output_dir=args.output_dir,
-    )
+    manifest = result.manifest
 
     print(f"\nTerminé pour '{manifest.dossier_id}'")
     print(
@@ -55,8 +50,8 @@ def main() -> None:
         f"  Tokens estimés  : {manifest.estimated_tokens:,}"
         + (" [ALERTE SEUIL]" if manifest.context_limit_warning else "")
     )
-    print(f"  Texte consolidé : {consolidated_path}")
-    print(f"  Manifeste audit : {manifest_path}")
+    print(f"  Texte consolidé : {result.consolidated_path}")
+    print(f"  Manifeste audit : {result.manifest_path}")
 
 
 if __name__ == "__main__":

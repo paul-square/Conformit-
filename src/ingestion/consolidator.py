@@ -14,7 +14,7 @@ logger = logging.getLogger(__name__)
 DOSSIER_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 
 
-def _validate_dossier_id(dossier_id: str) -> str:
+def validate_dossier_id(dossier_id: str) -> str:
     cleaned = dossier_id.strip()
     if not cleaned or ".." in cleaned or not DOSSIER_ID_PATTERN.match(cleaned):
         raise ValueError(
@@ -22,6 +22,10 @@ def _validate_dossier_id(dossier_id: str) -> str:
             "Caractères autorisés : lettres, chiffres, '-', '_' et '.' (sans '..')."
         )
     return cleaned
+
+
+# Alias rétrocompatible
+_validate_dossier_id = validate_dossier_id
 
 
 class TextConsolidator:
@@ -34,7 +38,7 @@ class TextConsolidator:
         documents: list[ParsedDocument],
         output_dir: Path,
     ) -> tuple[Path, Path, ConsolidationManifest]:
-        dossier_id = _validate_dossier_id(dossier_id)
+        dossier_id = validate_dossier_id(dossier_id)
         dossier_out = output_dir / dossier_id
         dossier_out.mkdir(parents=True, exist_ok=True)
 

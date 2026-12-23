@@ -1,6 +1,7 @@
 import csv
 import hashlib
 import logging
+import os
 from pathlib import Path
 from typing import Iterable
 
@@ -11,7 +12,11 @@ from docling.datamodel.pipeline_options import (
     RapidOcrOptions,
     TableFormerMode,
 )
-from docling.document_converter import DocumentConverter, PdfFormatOption
+from docling.document_converter import (
+    DocumentConverter,
+    ImageFormatOption,
+    PdfFormatOption,
+)
 
 from src.ingestion.models import ParsedDocument, ParseStatus
 
@@ -31,10 +36,12 @@ SUPPORTED_EXTENSIONS = (
     | CSV_EXTENSIONS
 )
 
+os.environ.setdefault("HF_HUB_OFFLINE", "1")
 
 class ComplianceDoclingParser:
     def __init__(
         self,
+        artifacts_path: Path | str | None = None,
         enable_ocr: bool = True,
         accurate_tables: bool = True,
         max_file_size_mb: int = 50,
@@ -46,11 +53,30 @@ class ComplianceDoclingParser:
         self.max_num_pages = max_num_pages
         self.excel_fallback_bytes = int(excel_fallback_mb * 1024 * 1024)
         self.excel_max_rows_per_sheet = excel_max_rows_per_sheet
-        self._converter = self._build_converter(enable_ocr, accurate_tables)
+
+        raw_artifacts = artifacts_path or os.getenv("DOCLING_ARTIFACTS_PATH")
+        self.artifacts_path: Path | None = (
+            Path(raw_artifacts).expanduser().resolve() if raw_artifacts else None
+        )
+        if self.artifacts_path is not None and not self.artifacts_path.is_dir():
+            raise FileNotFoundError(
+                f"Dossier de modèles Docling introuvable : {self.artifacts_path}"
+            )
+
+        self._converter = self._build_converter(
+            enable_ocr=enable_ocr,
+            accurate_tables=accurate_tables,
+            artifacts_path=self.artifacts_path,
+        )
 
     @staticmethod
-    def _build_converter(enable_ocr: bool, accurate_tables: bool) -> DocumentConverter:
+    def _build_converter(
+        enable_ocr: bool,
+        accurate_tables: bool,
+        artifacts_path: Path | None = None,
+    ) -> DocumentConverter:
         pdf_options = PdfPipelineOptions(
+            artifacts_path=artifacts_path,
             do_ocr=enable_ocr,
             do_table_structure=True,
             enable_remote_services=False,
@@ -63,13 +89,24 @@ class ComplianceDoclingParser:
         return DocumentConverter(
             format_options={
                 InputFormat.PDF: PdfFormatOption(pipeline_options=pdf_options),
+                InputFormat.IMAGE: ImageFormatOption(pipeline_options=pdf_options),
             }
         )
 
-    def parse_files(self, file_paths: Iterable[Path | str]) -> list[ParsedDocument]:
+    def parse_files(
+        self,
+        file_paths: Iterable[Path | str],
+        display_names: dict[Path, str] | None = None,
+    ) -> list[ParsedDocument]:
         """Parse an explicit list of files, deduplicating identical resolved paths."""
         seen: set[Path] = set()
         unique_paths: list[Path] = []
+
+        resolved_display_map = (
+            {Path(k).expanduser().resolve(): v for k, v in display_names.items()}
+            if display_names
+            else {}
+        )
 
         for raw_path in file_paths:
             resolved = Path(raw_path).expanduser().resolve()
@@ -80,11 +117,18 @@ class ComplianceDoclingParser:
         if not unique_paths:
             raise ValueError("La liste de fichiers fournie est vide.")
 
-        return [self.parse_file(path) for path in unique_paths]
+        return [
+            self.parse_file(path, display_name=resolved_display_map.get(path))
+            for path in unique_paths
+        ]
 
-    def parse_file(self, file_path: Path | str) -> ParsedDocument:
+    def parse_file(
+        self,
+        file_path: Path | str,
+        display_name: str | None = None,
+    ) -> ParsedDocument:
         resolved = Path(file_path).expanduser().resolve()
-        filepath_str = str(resolved)
+        filepath_str = display_name if display_name else str(resolved)
 
         logger.info("Traitement de : %s", filepath_str)
 
@@ -310,7 +354,11 @@ class ComplianceDoclingParser:
                 status=ParseStatus.PARTIAL if truncated else ParseStatus.SUCCESS,
                 parser_used="csv_reader",
                 markdown_content=md,
-                error_message=f"CSV tronqué à {self.excel_max_rows_per_sheet} lignes." if truncated else None,
+                error_message=(
+                    f"CSV tronqué à {self.excel_max_rows_per_sheet} lignes."
+                    if truncated
+                    else None
+                ),
             )
         except Exception as exc:
             return ParsedDocument(
